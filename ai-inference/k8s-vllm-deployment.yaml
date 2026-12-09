@@ -1,0 +1,157 @@
+# BhooMeter Private Self-Hosted AI Layout Inference — Kubernetes Manifests (AIL-022)
+# Strictly separate from ml-service (SAM boundary detection) and layout-engine.
+# Enforces Bearer auth via Kubernetes Secret, pinned model/quantization/image,
+# GPU/CPU/memory limits, startup/readiness/liveness probes, and egress-blocking NetworkPolicy.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bhoometer-ai-layout-vllm
+  labels:
+    app: bhoometer-ai-layout-vllm
+    component: ai-layout-inference
+    bhoometer.io/isolated-from: ml-service-sam
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: bhoometer-ai-layout-vllm
+  template:
+    metadata:
+      labels:
+        app: bhoometer-ai-layout-vllm
+        component: ai-layout-inference
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: vllm
+          image: vllm/vllm-openai:v0.8.5.post1
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: AI_LAYOUT_SELF_HOSTED_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: bhoometer-ai-inference-secret
+                  key: api-key
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            - name: DO_NOT_TRACK
+              value: "1"
+          args:
+            - "--model"
+            - "Qwen/Qwen3-32B"
+            - "--revision"
+            - "PINNED_HF_COMMIT_SHA"
+            - "--quantization"
+            - "fp8"
+            - "--dtype"
+            - "auto"
+            - "--host"
+            - "0.0.0.0"
+            - "--port"
+            - "8000"
+            - "--api-key"
+            - "$(AI_LAYOUT_SELF_HOSTED_API_KEY)"
+            - "--guided-decoding-backend"
+            - "xgrammar"
+            - "--default-chat-template-kwargs"
+            - "{\"enable_thinking\": false}"
+            - "--max-model-len"
+            - "8192"
+            - "--max-num-seqs"
+            - "16"
+            - "--gpu-memory-utilization"
+            - "0.90"
+            - "--disable-log-requests"
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "4"
+              memory: "24Gi"
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "8"
+              memory: "48Gi"
+              nvidia.com/gpu: "1"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            failureThreshold: 20
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: hf-model-cache
+              mountPath: /root/.cache/huggingface
+              readOnly: true
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: hf-model-cache
+          persistentVolumeClaim:
+            claimName: bhoometer-ai-model-cache-pvc
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bhoometer-ai-layout-vllm
+  labels:
+    app: bhoometer-ai-layout-vllm
+spec:
+  type: ClusterIP
+  selector:
+    app: bhoometer-ai-layout-vllm
+  ports:
+    - name: http
+      port: 8020
+      targetPort: 8000
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bhoometer-ai-layout-vllm-private-only
+spec:
+  podSelector:
+    matchLabels:
+      app: bhoometer-ai-layout-vllm
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: bhoometer-backend
+      ports:
+        - protocol: TCP
+          port: 8000
+  # Empty egress denies all outbound network traffic from the inference pod
+  # (weights are mounted read-only from PVC with HF_HUB_OFFLINE=1).
+  egress: []

@@ -1,0 +1,96 @@
+# BhooMeter Private Self-Hosted AI Layout Inference (AIL-022)
+# Strictly separate from:
+#   - ml-service (SAM boundary detection, port 8000)
+#   - layout-engine (Python CP-SAT/Shapely/ezdxf solver, port 8010)
+#
+# Required env before starting:
+#   export AI_LAYOUT_SELF_HOSTED_API_KEY="<strong-private-bearer-token>"
+#   export VLLM_MODEL_REVISION="<pinned-hf-commit-sha>"
+#
+# Recommended production hardware (AIL-005):
+#   - 1x NVIDIA L40S 48GB with VLLM_QUANTIZATION=fp8 (default)
+#   - OR 1x NVIDIA A100/H100 80GB with VLLM_QUANTIZATION=none (BF16)
+#
+# Prefetch weights into ./hf-cache on a build/staging host, then run with
+# HF_HUB_OFFLINE=1 and the internal-only Docker network below so runtime
+# inference has zero external internet egress.
+
+services:
+  ai-layout-vllm:
+    image: vllm/vllm-openai:v0.8.5.post1
+    container_name: bhoometer-ai-layout-vllm
+    restart: unless-stopped
+    shm_size: "16g"
+    environment:
+      HUGGING_FACE_HUB_TOKEN: "${HUGGING_FACE_HUB_TOKEN:-}"
+      HF_HUB_OFFLINE: "${HF_HUB_OFFLINE:-1}"
+      TRANSFORMERS_OFFLINE: "${HF_HUB_OFFLINE:-1}"
+      VLLM_USAGE_STATS_SERVER: ""
+      DO_NOT_TRACK: "1"
+    command:
+      - "--model"
+      - "${AI_LAYOUT_SELF_HOSTED_MODEL:-Qwen/Qwen3-32B}"
+      - "--revision"
+      - "${VLLM_MODEL_REVISION:-main}"
+      - "--quantization"
+      - "${VLLM_QUANTIZATION:-fp8}"
+      - "--dtype"
+      - "auto"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+      - "--api-key"
+      - "${AI_LAYOUT_SELF_HOSTED_API_KEY:?AI_LAYOUT_SELF_HOSTED_API_KEY must be set}"
+      - "--guided-decoding-backend"
+      - "xgrammar"
+      - "--default-chat-template-kwargs"
+      - "{\"enable_thinking\": false}"
+      - "--max-model-len"
+      - "${VLLM_MAX_MODEL_LEN:-8192}"
+      - "--max-num-seqs"
+      - "${VLLM_MAX_NUM_SEQS:-16}"
+      - "--gpu-memory-utilization"
+      - "${VLLM_GPU_MEMORY_UTILIZATION:-0.90}"
+      - "--disable-log-requests"
+    ports:
+      # Bound strictly to loopback or private VPC interface on host port 8020.
+      - "${VLLM_BIND_HOST:-127.0.0.1}:${VLLM_PORT:-8020}:8000"
+    volumes:
+      - "${VLLM_HF_CACHE_DIR:-./hf-cache}:/root/.cache/huggingface"
+    networks:
+      - ai_inference_private
+    deploy:
+      resources:
+        limits:
+          cpus: "8.0"
+          memory: 48G
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+        reservations:
+          cpus: "4.0"
+          memory: 24G
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 180s
+
+networks:
+  ai_inference_private:
+    driver: bridge
+    # Disables outbound public internet routing from the inference container.
+    internal: true
